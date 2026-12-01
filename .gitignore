@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+
+# AgentOS runtime data (default --root of agentos-cli)
+.agentos_runtime/
+
+# Secrets
+.env
+.env.*
+
+# macOS
+.DS_Store

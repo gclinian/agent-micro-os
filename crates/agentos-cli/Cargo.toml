@@ -1,0 +1,18 @@
+[package]
+name = "agentos-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agentos-core.workspace = true
+agentos-ipc.workspace = true
+agentos-vfs.workspace = true
+agentos-sandbox.workspace = true
+agentos-llm.workspace = true
+agentos-kernel.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

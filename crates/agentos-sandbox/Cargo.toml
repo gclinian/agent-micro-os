@@ -1,0 +1,14 @@
+[package]
+name = "agentos-sandbox"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agentos-core.workspace = true
+agentos-vfs.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
