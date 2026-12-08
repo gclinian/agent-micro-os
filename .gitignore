@@ -1,5 +1,5 @@
 # Rust build output
-/target/
+target/
 
 # AgentOS runtime data (default --root of agentos-cli)
 .agentos_runtime/

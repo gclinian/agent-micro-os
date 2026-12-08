@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agentos-core",
+    "crates/agentos-ipc",
+    "crates/agentos-vfs",
+    "crates/agentos-sandbox",
+    "crates/agentos-llm",
+    "crates/agentos-kernel",
+    "crates/agentos-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+agentos-core = { path = "crates/agentos-core" }
+agentos-ipc = { path = "crates/agentos-ipc" }
+agentos-vfs = { path = "crates/agentos-vfs" }
+agentos-sandbox = { path = "crates/agentos-sandbox" }
+agentos-llm = { path = "crates/agentos-llm" }
+agentos-kernel = { path = "crates/agentos-kernel" }

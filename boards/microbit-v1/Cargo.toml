@@ -1,0 +1,17 @@
+[package]
+name = "wakeframe-microbit"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "wakeframe-microbit"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+wakeframe-alarm-panel = { path = "../../apps/alarm-panel" }
+wakeframe-kernel = { path = "../../kernel" }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+nrf51-pac = { version = "0.12", features = ["rt"] }
