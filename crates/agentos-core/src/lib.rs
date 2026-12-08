@@ -37,9 +37,17 @@ pub enum AgentState {
     Pending,
     Running,
     Paused,
+    /// A kill was requested and the kernel is cleaning up the process.
+    Stopping,
     Completed,
     Killed,
     Failed(String),
+}
+
+impl AgentState {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Killed | Self::Failed(_))
+    }
 }
 
 /// Fine-grained capabilities granted to an agent.
@@ -222,11 +230,7 @@ impl IpcMessage {
         }
     }
 
-    pub fn broadcast(
-        from: AgentId,
-        topic: impl Into<String>,
-        payload: serde_json::Value,
-    ) -> Self {
+    pub fn broadcast(from: AgentId, topic: impl Into<String>, payload: serde_json::Value) -> Self {
         Self {
             id: Uuid::new_v4(),
             from,

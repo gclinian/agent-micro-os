@@ -242,12 +242,18 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let content = json["choices"][0]["message"]["content"]
             .as_str()
-            .unwrap_or_default()
+            .ok_or_else(|| {
+                KernelError::LlmError("provider response is missing a text reply".into())
+            })?
             .to_string();
+        let prompt_tokens = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        let completion_tokens = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
         let usage = TokenUsage {
-            prompt_tokens: json["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
-            completion_tokens: json["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-            total_tokens: json["usage"]["total_tokens"].as_u64().unwrap_or(0),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: json["usage"]["total_tokens"]
+                .as_u64()
+                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens)),
         };
         let model = json["model"].as_str().unwrap_or(&req.model).to_string();
 
@@ -266,12 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_checks_capability_and_rate_limits() {
-        let gw = LlmGateway::new(
-            Arc::new(MockLlmProvider),
-            2,
-            2,
-            Duration::from_millis(50),
-        );
+        let gw = LlmGateway::new(Arc::new(MockLlmProvider), 2, 2, Duration::from_millis(50));
 
         let no_caps = CapabilitySet::new();
         let req = LlmRequest {

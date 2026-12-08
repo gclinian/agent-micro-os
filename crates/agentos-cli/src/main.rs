@@ -1,6 +1,8 @@
-//! AgentOS CLI: boots the micro-kernel and runs a multi-agent demonstration.
+//! Command-line entry point for AgentOS.
 
-use agentos_core::{AgentId, CapabilitySet, ResourceBudget, Result};
+mod run;
+
+use agentos_core::{AgentId, AgentState, CapabilitySet, KernelError, ResourceBudget, Result};
 use agentos_kernel::{Agent, AgentContext, Kernel};
 use agentos_llm::{
     ChatMessage, LlmGateway, LlmProvider, LlmRequest, MockLlmProvider, OpenAiCompatibleProvider,
@@ -12,11 +14,13 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "agentos", about = "AgentOS - Userspace Micro-OS for AI Agents in Rust")]
+#[command(
+    name = "agentos",
+    about = "AgentOS - Userspace Micro-OS for AI Agents in Rust"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -24,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run one prompt through an agent and save its reply.
+    Run(run::RunArgs),
     /// Run a multi-agent demo (Planner + Worker + Restricted Sandbox check).
     Demo {
         /// Root directory for VFS and memory persistence.
@@ -84,8 +90,11 @@ impl Agent for WorkerAgent {
         // Save in shared memory store and reply to planner.
         ctx.shared_mem_set("latest_summary", json!(llm_resp.content))
             .await?;
-        ctx.publish("agent.events", json!({"event": "task_done", "agent": "worker-1"}))
-            .await?;
+        ctx.publish(
+            "agent.events",
+            json!({"event": "task_done", "agent": "worker-1"}),
+        )
+        .await?;
         ctx.send_ipc(
             msg.from,
             json!({
@@ -101,7 +110,7 @@ impl Agent for WorkerAgent {
 }
 
 struct PlannerAgent {
-    worker_id: oneshot::Receiver<AgentId>,
+    worker_id: AgentId,
 }
 
 #[async_trait]
@@ -112,10 +121,7 @@ impl Agent for PlannerAgent {
 
     async fn run(&mut self, ctx: &mut AgentContext) -> Result<()> {
         let mut events = ctx.subscribe("agent.events").await?;
-        let worker = self
-            .worker_id
-            .try_recv()
-            .map_err(|_| agentos_core::KernelError::Other("worker id not ready".into()))?;
+        let worker = self.worker_id;
 
         println!("[planner-0] dispatching task to worker {worker}");
         ctx.send_ipc(
@@ -139,7 +145,10 @@ impl Agent for PlannerAgent {
         let denied = ctx
             .call_tool("http_get", json!({"url": "https://example.com"}))
             .await;
-        println!("[planner-0] unpermitted http_get result: {:?}", denied.err());
+        println!(
+            "[planner-0] unpermitted http_get result: {:?}",
+            denied.err()
+        );
 
         Ok(())
     }
@@ -148,6 +157,7 @@ impl Agent for PlannerAgent {
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
@@ -157,6 +167,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Commands::Demo {
         root: PathBuf::from(".agentos_runtime"),
     }) {
+        Commands::Run(args) => run::execute(args).await?,
         Commands::Tools => {
             let reg = ToolRegistry::with_builtins();
             println!("Registered AgentOS Sandbox Tools:");
@@ -172,13 +183,27 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn run_demo(root: PathBuf) -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn live_provider(key: String) -> Arc<dyn LlmProvider> {
+    let base = std::env::var("OPENAI_BASE_URL")
+        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+    Arc::new(OpenAiCompatibleProvider::new(base, key))
+}
+
+fn require_completed(name: &str, state: AgentState) -> Result<()> {
+    match state {
+        AgentState::Completed => Ok(()),
+        AgentState::Failed(reason) => Err(KernelError::Other(format!("{name} failed: {reason}"))),
+        other => Err(KernelError::Other(format!(
+            "{name} ended in state {other:?}"
+        ))),
+    }
+}
+
+async fn run_demo(root: PathBuf) -> Result<()> {
     let provider: Arc<dyn LlmProvider> = match std::env::var("OPENAI_API_KEY") {
         Ok(key) if !key.is_empty() => {
-            let base = std::env::var("OPENAI_BASE_URL")
-                .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-            println!("Using OpenAiCompatibleProvider ({base})");
-            Arc::new(OpenAiCompatibleProvider::new(base, key))
+            println!("Using OpenAiCompatibleProvider");
+            live_provider(key)
         }
         _ => {
             println!("Using MockLlmProvider (set OPENAI_API_KEY to use a live model)");
@@ -195,8 +220,6 @@ async fn run_demo(root: PathBuf) -> std::result::Result<(), Box<dyn std::error::
     )
     .await?;
 
-    let (tx_worker_id, rx_worker_id) = oneshot::channel();
-
     let worker_caps = CapabilitySet::standard_agent().with_shell(vec!["echo".into()]);
     let worker_id = kernel
         .spawn(
@@ -209,13 +232,10 @@ async fn run_demo(root: PathBuf) -> std::result::Result<(), Box<dyn std::error::
             },
         )
         .await?;
-    let _ = tx_worker_id.send(worker_id);
 
     let planner_id = kernel
         .spawn(
-            Box::new(PlannerAgent {
-                worker_id: rx_worker_id,
-            }),
+            Box::new(PlannerAgent { worker_id }),
             CapabilitySet::standard_agent(),
             ResourceBudget {
                 max_tokens: Some(1_000),
@@ -225,8 +245,11 @@ async fn run_demo(root: PathBuf) -> std::result::Result<(), Box<dyn std::error::
         )
         .await?;
 
-    let _ = kernel.wait(worker_id).await?;
-    let _ = kernel.wait(planner_id).await?;
+    let worker_state = kernel.wait(worker_id).await?;
+    if worker_state != AgentState::Completed {
+        kernel.kill(planner_id).await?;
+    }
+    let planner_state = kernel.wait(planner_id).await?;
 
     println!("\n=== AgentOS Process Table ===");
     println!(
@@ -245,5 +268,6 @@ async fn run_demo(root: PathBuf) -> std::result::Result<(), Box<dyn std::error::
         );
     }
 
-    Ok(())
+    require_completed("worker", worker_state)?;
+    require_completed("planner", planner_state)
 }

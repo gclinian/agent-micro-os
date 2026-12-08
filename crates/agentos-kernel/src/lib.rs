@@ -10,13 +10,15 @@ use agentos_llm::{LlmGateway, LlmRequest, LlmResponse};
 use agentos_sandbox::{ToolContext, ToolRegistry};
 use agentos_vfs::{MemoryStore, ScopedVfs};
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
-use tracing::{info, warn};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tracing::info;
 
 /// Lifecycle control signals sent from the kernel to a running agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +135,10 @@ impl AgentContext {
             .require(self.capabilities.has_ipc_pubsub(), "IpcPubSub")?;
         let topic = topic.into();
         self.ipc
-            .publish(topic.clone(), IpcMessage::broadcast(self.id, topic, payload))
+            .publish(
+                topic.clone(),
+                IpcMessage::broadcast(self.id, topic, payload),
+            )
             .await
     }
 
@@ -230,10 +235,9 @@ impl AgentContext {
 
 struct ProcessEntry {
     name: String,
-    state: Arc<RwLock<AgentState>>,
+    state: watch::Sender<AgentState>,
     usage: Arc<Mutex<ResourceUsage>>,
     control_tx: watch::Sender<ControlSignal>,
-    done_notify: Arc<Notify>,
 }
 
 /// The AgentOS Micro-Kernel managing agents, IPC, VFS, memory, tools, and LLM gateway.
@@ -294,9 +298,9 @@ impl Kernel {
         let mailbox = self.ipc.register_agent(id, 64).await;
 
         let (control_tx, mut control_rx) = watch::channel(ControlSignal::Run);
-        let state = Arc::new(RwLock::new(AgentState::Running));
+        let (state, _) = watch::channel(AgentState::Running);
         let usage = Arc::new(Mutex::new(ResourceUsage::default()));
-        let done_notify = Arc::new(Notify::new());
+        let started_at = Instant::now();
 
         let mut ctx = AgentContext {
             id,
@@ -304,7 +308,7 @@ impl Kernel {
             capabilities,
             budget: budget.clone(),
             usage: Arc::clone(&usage),
-            started_at: Instant::now(),
+            started_at,
             ipc: self.ipc.clone(),
             mailbox,
             vfs,
@@ -318,126 +322,118 @@ impl Kernel {
             id,
             ProcessEntry {
                 name: name.clone(),
-                state: Arc::clone(&state),
+                state: state.clone(),
                 usage: Arc::clone(&usage),
                 control_tx,
-                done_notify: Arc::clone(&done_notify),
             },
         );
 
         let ipc_cleanup = self.ipc.clone();
-        let state_ref = Arc::clone(&state);
-        let usage_ref = Arc::clone(&usage);
-        let notify_ref = Arc::clone(&done_notify);
-        let started_at = Instant::now();
 
         info!(%id, agent = %name, "spawning agent");
 
         tokio::spawn(async move {
-            let kill_fut = async {
-                loop {
-                    if *control_rx.borrow() == ControlSignal::Kill {
-                        break;
-                    }
-                    if control_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            };
-
             let timeout_fut = async {
                 match budget.max_wall_time_ms {
-                    Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                    Some(ms) => {
+                        tokio::time::sleep(
+                            Duration::from_millis(ms).saturating_sub(started_at.elapsed()),
+                        )
+                        .await
+                    }
                     None => std::future::pending::<()>().await,
                 }
             };
 
-            let final_state = tokio::select! {
-                res = agent.run(&mut ctx) => {
-                    match res {
-                        Ok(()) => AgentState::Completed,
-                        Err(e) => {
-                            if *ctx.control_rx.borrow() == ControlSignal::Kill {
-                                AgentState::Killed
-                            } else {
-                                AgentState::Failed(e.to_string())
-                            }
-                        }
-                    }
-                }
-                _ = kill_fut => {
-                    warn!(%id, agent = %name, "agent killed");
-                    AgentState::Killed
-                }
-                _ = timeout_fut => {
-                    warn!(%id, agent = %name, "agent exceeded wall-time budget");
-                    AgentState::Failed("resource budget exceeded: wall time limit".into())
-                }
+            let run = AssertUnwindSafe(async { agent.run(&mut ctx).await }).catch_unwind();
+            let outcome = tokio::select! {
+                biased;
+                _ = control_rx.wait_for(|s| *s == ControlSignal::Kill) => AgentState::Killed,
+                _ = timeout_fut => AgentState::Failed("resource budget exceeded: wall time limit".into()),
+                res = run => match res {
+                    Ok(Ok(())) => AgentState::Completed,
+                    Ok(Err(err)) => AgentState::Failed(err.to_string()),
+                    Err(_) => AgentState::Failed("agent panicked".into()),
+                },
             };
 
-            {
-                let mut u = usage_ref.lock().await;
-                u.elapsed_ms = started_at.elapsed().as_millis() as u64;
-            }
-            *state_ref.write().await = final_state.clone();
+            drop(ctx);
             ipc_cleanup.unregister_agent(id).await;
-            notify_ref.notify_waiters();
-            info!(%id, agent = %name, state = ?final_state, "agent exited");
+            usage.lock().await.elapsed_ms = started_at.elapsed().as_millis() as u64;
+            state.send_modify(|current| {
+                *current = if *current == AgentState::Stopping {
+                    AgentState::Killed
+                } else {
+                    outcome
+                };
+            });
+            info!(%id, agent = %name, state = ?*state.borrow(), "agent exited");
         });
 
         Ok(id)
     }
 
     pub async fn pause(&self, id: AgentId) -> Result<()> {
-        let guard = self.processes.read().await;
-        let entry = guard.get(&id).ok_or(KernelError::AgentNotFound(id))?;
-        let _ = entry.control_tx.send(ControlSignal::Pause);
-        *entry.state.write().await = AgentState::Paused;
-        Ok(())
+        self.control(id, ControlSignal::Pause).await
     }
 
     pub async fn resume(&self, id: AgentId) -> Result<()> {
-        let guard = self.processes.read().await;
-        let entry = guard.get(&id).ok_or(KernelError::AgentNotFound(id))?;
-        let _ = entry.control_tx.send(ControlSignal::Run);
-        *entry.state.write().await = AgentState::Running;
-        Ok(())
+        self.control(id, ControlSignal::Run).await
     }
 
     pub async fn kill(&self, id: AgentId) -> Result<()> {
+        self.control(id, ControlSignal::Kill).await
+    }
+
+    async fn control(&self, id: AgentId, signal: ControlSignal) -> Result<()> {
         let guard = self.processes.read().await;
         let entry = guard.get(&id).ok_or(KernelError::AgentNotFound(id))?;
-        let _ = entry.control_tx.send(ControlSignal::Kill);
-        Ok(())
+        let accepted = entry.state.send_if_modified(|state| {
+            if state.is_terminal() || *state == AgentState::Stopping {
+                return false;
+            }
+            entry.control_tx.send_replace(signal);
+            *state = match signal {
+                ControlSignal::Run => AgentState::Running,
+                ControlSignal::Pause => AgentState::Paused,
+                ControlSignal::Kill => AgentState::Stopping,
+            };
+            true
+        });
+        if accepted || signal == ControlSignal::Kill {
+            Ok(())
+        } else {
+            Err(KernelError::Other(format!(
+                "cannot {signal:?} agent {id} in state {:?}",
+                *entry.state.borrow()
+            )))
+        }
     }
 
     /// Wait until the specified agent reaches a terminal state.
     pub async fn wait(&self, id: AgentId) -> Result<AgentState> {
-        let (state_ref, notify_ref) = {
+        let mut state = {
             let guard = self.processes.read().await;
             let entry = guard.get(&id).ok_or(KernelError::AgentNotFound(id))?;
-            (Arc::clone(&entry.state), Arc::clone(&entry.done_notify))
+            entry.state.subscribe()
         };
 
-        loop {
-            let current = state_ref.read().await.clone();
-            match current {
-                AgentState::Completed | AgentState::Killed | AgentState::Failed(_) => {
-                    return Ok(current);
-                }
-                _ => notify_ref.notified().await,
-            }
-        }
+        state
+            .wait_for(AgentState::is_terminal)
+            .await
+            .map(|state| state.clone())
+            .map_err(|_| KernelError::Other(format!("state channel closed for agent {id}")))
     }
 
     pub async fn list_agents(&self) -> Vec<AgentInfo> {
         let guard = self.processes.read().await;
         let mut out = Vec::with_capacity(guard.len());
         for (id, entry) in guard.iter() {
+            let state = entry.state.borrow().clone();
             out.push(AgentInfo {
                 id: *id,
                 name: entry.name.clone(),
-                state: entry.state.read().await.clone(),
+                state,
                 usage: entry.usage.lock().await.clone(),
             });
         }
@@ -448,10 +444,11 @@ impl Kernel {
     pub async fn get_agent(&self, id: AgentId) -> Option<AgentInfo> {
         let guard = self.processes.read().await;
         let entry = guard.get(&id)?;
+        let state = entry.state.borrow().clone();
         Some(AgentInfo {
             id,
             name: entry.name.clone(),
-            state: entry.state.read().await.clone(),
+            state,
             usage: entry.usage.lock().await.clone(),
         })
     }
@@ -499,6 +496,77 @@ mod tests {
     }
 
     struct ForeverAgent;
+
+    struct PanicOnMessage;
+
+    #[async_trait]
+    impl Agent for PanicOnMessage {
+        fn name(&self) -> &str {
+            "panic-on-message"
+        }
+        async fn run(&mut self, ctx: &mut AgentContext) -> Result<()> {
+            ctx.recv_ipc().await?;
+            panic!("test agent panic");
+        }
+    }
+
+    #[tokio::test]
+    async fn panic_wakes_concurrent_and_late_waiters_after_cleanup() {
+        let root = std::env::temp_dir().join(AgentId::new().0.to_string());
+        let kernel = Kernel::boot(
+            &root,
+            MemoryStore::new(),
+            ToolRegistry::new(),
+            LlmGateway::with_default_limits(Arc::new(MockLlmProvider)),
+        )
+        .await
+        .unwrap();
+        let id = kernel
+            .spawn(
+                Box::new(PanicOnMessage),
+                CapabilitySet::new(),
+                ResourceBudget::default(),
+            )
+            .await
+            .unwrap();
+        let message = || IpcMessage::direct(id, id, json!("finish"));
+        let (a, b, sent) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(biased; kernel.wait(id), kernel.wait(id), kernel.ipc().send(message()))
+        })
+        .await
+        .expect("waiters must see the panic");
+        sent.unwrap();
+        let failed = a.unwrap();
+        assert_eq!(failed, AgentState::Failed("agent panicked".into()));
+        assert_eq!(b.unwrap(), failed);
+        assert_eq!(kernel.wait(id).await.unwrap(), failed);
+        assert!(matches!(
+            kernel.ipc().send(message()).await,
+            Err(KernelError::AgentNotFound(_))
+        ));
+        assert!(kernel.resume(id).await.is_err());
+        assert!(kernel.pause(id).await.is_err());
+        assert_eq!(kernel.get_agent(id).await.unwrap().state, failed);
+
+        // A wall-time limit also terminates an agent blocked on its mailbox.
+        let blocked = kernel
+            .spawn(
+                Box::new(PanicOnMessage),
+                CapabilitySet::new(),
+                ResourceBudget {
+                    max_wall_time_ms: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(2), kernel.wait(blocked))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(state, AgentState::Failed(reason) if reason.contains("wall time")));
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
 
     #[async_trait]
     impl Agent for ForeverAgent {
@@ -548,6 +616,7 @@ mod tests {
 
         let state = kernel.wait(id).await.unwrap();
         assert_eq!(state, AgentState::Completed);
+        assert!(kernel.resume(id).await.is_err());
 
         let info = kernel.get_agent(id).await.unwrap();
         assert_eq!(info.usage.tool_calls, 1);
@@ -568,6 +637,7 @@ mod tests {
             AgentState::Paused
         );
         kernel.kill(forever_id).await.unwrap();
+        assert!(kernel.resume(forever_id).await.is_err());
         let killed_state = kernel.wait(forever_id).await.unwrap();
         assert_eq!(killed_state, AgentState::Killed);
 

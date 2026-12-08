@@ -52,6 +52,7 @@ dependencies = [
  "agentos-sandbox",
  "agentos-vfs",
  "async-trait",
+ "futures-util",
  "serde",
  "serde_json",
  "tokio",
